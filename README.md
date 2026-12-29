@@ -30,7 +30,7 @@ or malformed — the discipline you need to drive a real socket loop.
 
 ## Status
 
-- 256 assertions, green on MLton and Poly/ML, both printing `256 passed, 0 failed`.
+- 266 assertions, green on MLton and Poly/ML, both printing `266 passed, 0 failed`.
 - Basis-library only; deterministic across compilers.
 - Vendors `sml-buffer` (Layout B), byte-identical to upstream.
 - Integer replies use `IntInf.int` so 64-bit (and larger) wire integers decode

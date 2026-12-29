@@ -476,6 +476,17 @@ struct
                    (IntInf.toString n, R.doubleToString (Real.fromLargeInt n)))
         [158939177053988915832122844082598785466854609569952765389771980757677653719234510826167173700911104,
          IntInf.pow (2, 330)]
+      (* odd integers between 2^52 and 2^53, where adding 0.5 is inexact *)
+      val () = List.app
+        (fn s => Harness.checkString ("doubleToString " ^ s)
+                   (s, R.doubleToString
+                         (let val neg = String.isPrefix "-" s
+                              val r = Real.fromLargeInt (valOf (IntInf.fromString
+                                        (if neg then String.extract (s, 1, NONE) else s)))
+                          in if neg then ~r else r end)))
+        ["4503599627370497", "-4503599627370497", "5518851053638935",
+         "-5518851053638935", "7592978758345419", "9007199254740991",
+         "-9007199254740991"]
       fun exact r =
         case R.decode3 (R.encode3 (R.Double r)) of
             SOME (R.Double r', _) => Real.== (r, r')
@@ -491,7 +502,7 @@ struct
       val () = Harness.section "RESP3 Double parsing is strict"
       val () = List.app
         (fn t => Harness.check ("\"" ^ t ^ "\" is NONE") (none3 ("," ^ t ^ "\r\n")))
-        ["3abc", "~3", " 3", "3 ", "", "-", "+", ".5", "3.", "3.e5", "1e", "1e+", "1e~5",
+        ["3abc", "~3", " 3", "3 ", "", "-", "+", ".5", ".", "-.5", "1e", "1e+", "1e~5",
          "1e5x", "1.2.3", "--3", "+-3", "infinity", "INF", "NaN", "0x10"]
       val () = List.app
         (fn (t, r) =>
@@ -500,7 +511,7 @@ struct
                  SOME (R.Double r', n) => Real.== (r, r') andalso n = size t + 3
                | _ => false))
         [("3", 3.0), ("+3", 3.0), ("-3.5", ~3.5), ("1e5", 1E5), ("1E+5", 1E5),
-         ("25e-2", 0.25), ("-2.5E-1", ~0.25), ("007", 7.0), ("+inf", Real.posInf),
+         ("25e-2", 0.25), ("-2.5E-1", ~0.25), ("007", 7.0), ("3.", 3.0), ("-3.", ~3.0), ("3.e5", 3E5), ("+inf", Real.posInf),
          ("1e999999999999", Real.posInf), ("-1e999999999999", Real.negInf),
          ("1e-999999999999", 0.0), ("0e999999999999", 0.0),
          ("1e309", Real.posInf), ("9007199254740993", 9007199254740992.0),

@@ -261,7 +261,7 @@ struct
         end
     end
 
-  (* `mant` is digits[.digits]; `exp` is SML integer text, or "" for none. *)
+  (* `mant` is digits[.[digits]]; `exp` is SML integer text, or "" for none. *)
   fun decimalToReal (mant, exp) =
     let
       val (whole, frac) =
@@ -345,8 +345,10 @@ struct
     else if Real.== (r, 0.0) then (if Real.signBit r then "-0" else "0")
     else if Real.== (r, Real.realFloor r) then
       (* integral value -> no decimal point; through IntInf because Poly/ML's
-         `StringCvt.FIX` can drop a final digit of a large value *)
-      intStrInf (Real.toLargeInt IEEEReal.TO_NEAREST r)
+         `StringCvt.FIX` can drop a final digit of a large value. `r` is already
+         an integer, so truncation is exact; TO_NEAREST is not on Poly/ML, which
+         adds 0.5 first and so changes odd values above 2^52. *)
+      intStrInf (Real.toLargeInt IEEEReal.TO_ZERO r)
     else
       if r < 0.0 then "-" ^ fractionToString (Real.~ r) else fractionToString r
 
@@ -406,7 +408,7 @@ struct
     if k < size line andalso Char.isDigit (String.sub (line, k))
     then skipDigits (line, k + 1) else k
 
-  (* Split an unsigned decimal `digits[.digits][(e|E)[+|-]digits]` starting at
+  (* Split an unsigned decimal `digits[.[digits]][(e|E)[+|-]digits]` starting at
      `i0` into its mantissa text, whether the exponent is negative, and the
      exponent digits ("" if absent). NONE unless the whole line matches. *)
   fun splitDecimal (line, i0) =
@@ -418,7 +420,7 @@ struct
         then skipDigits (line, i1 + 1) else i1
       val mant = String.substring (line, i0, i2 - i0)
     in
-      if i1 = i0 orelse i2 = i1 + 1 then NONE
+      if i1 = i0 then NONE
       else if i2 = n then SOME (mant, false, "")
       else if Char.toLower (String.sub (line, i2)) <> #"e" then NONE
       else
