@@ -41,8 +41,13 @@ sig
     | Bulk   of string option
     | Array  of resp list option
 
+  (* Raised by `encode` and `encode3` for a value that has no RESP encoding. *)
+  exception Encode of string
+
   (* `encode v` serializes a RESP value to its on-wire byte string. Negative
-     integers use a leading '-' (RESP convention), never SML's '~'. *)
+     integers use a leading '-' (RESP convention), never SML's '~'. Raises
+     `Encode` if a `Simple` or `Error` contains CR or LF, which would end the
+     line early; use `Bulk` for arbitrary bytes. *)
   val encode : resp -> string
 
   (* `decode bytes` parses a single RESP value from the FRONT of `bytes`,
@@ -50,7 +55,8 @@ sig
      caller can advance a stream cursor). It returns NONE when the input is
      truncated (not enough bytes have arrived yet) or malformed. Trailing bytes
      beyond the first complete value are ignored and reflected in the unused
-     remainder (size bytes - consumed). *)
+     remainder (size bytes - consumed). Lengths and counts must be unsigned
+     digits, or exactly "-1" for a null. *)
   val decode : string -> (resp * int) option
 
   (* `cmd args` frames a client command as a RESP array of bulk strings, e.g.
@@ -100,14 +106,19 @@ sig
      The format is fixed so it is byte-identical under MLton and Poly/ML:
        - non-finite: "inf", "-inf", "nan";
        - integral values: no decimal point ("3", "-3");
-       - otherwise: a fixed-precision decimal with trailing zeros stripped
-         ("3.25"). Negatives use a leading '-', never SML's '~'. *)
+       - otherwise: 15, 16 or 17 significant digits, the fewest that read back
+         as the same real, with trailing zeros stripped ("3.25"); magnitudes
+         below 0.0001 use an exponent ("1.5e-7").
+     Negatives (and negative zero) use a leading '-', never SML's '~'. *)
   val doubleToString : real -> string
 
   (* `encode3 v` serializes a RESP3 value to its on-wire byte string;
      `decode3 bytes` parses one value3 from the front, returning the value and
      the number of bytes consumed (NONE when truncated or malformed) -- exactly
-     the contract of `encode`/`decode`. *)
+     the contract of `encode`/`decode`. `encode3` raises `Encode` for CR or LF in
+     a `SimpleString` or `SimpleError`, a `BigNumber` that is not an optionally
+     signed run of digits, and a `Verbatim` format that is not 3 bytes without
+     ':'. *)
   val encode3 : value3 -> string
   val decode3 : string -> (value3 * int) option
 

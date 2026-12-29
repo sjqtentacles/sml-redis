@@ -30,7 +30,7 @@ or malformed — the discipline you need to drive a real socket loop.
 
 ## Status
 
-- 135 assertions, green on MLton and Poly/ML, both printing `135 passed, 0 failed`.
+- 256 assertions, green on MLton and Poly/ML, both printing `256 passed, 0 failed`.
 - Basis-library only; deterministic across compilers.
 - Vendors `sml-buffer` (Layout B), byte-identical to upstream.
 - Integer replies use `IntInf.int` so 64-bit (and larger) wire integers decode
@@ -125,6 +125,8 @@ datatype value3 =
   | BlobString of string option     (* "$5\r\nhello\r\n" / null "$-1\r\n"        *)
   | Array3 of value3 list option    (* "*2\r\n...\r\n..." / null "*-1\r\n"        *)
 
+exception Encode of string  (* raised by encode / encode3, see below *)
+
 val doubleToString : real -> string             (* the ',' Double payload  *)
 val encode3 : value3 -> string
 val decode3 : string -> (value3 * int) option   (* value + bytes consumed  *)
@@ -154,13 +156,15 @@ Redis.pipeline [Redis.get "a", Redis.get "b"]
 ### Semantics
 
 - `encode v` produces the canonical RESP byte string. Negative integers use a
-  leading `-` (RESP convention), never SML's `~`.
+  leading `-` (RESP convention), never SML's `~`. It raises `Encode` when a
+  `Simple` or `Error` contains CR or LF, which would split the frame.
 - `decode bytes` parses **one** value from the front of `bytes`:
   - on success returns `SOME (v, n)` where `n` is the number of bytes the value
     occupied — advance your cursor by `n` and decode the remainder for the next
     frame;
   - returns `NONE` when the input is **truncated** (a complete frame hasn't
-    arrived) or **malformed** (bad type byte, non-numeric length, etc.).
+    arrived) or **malformed** (bad type byte, non-numeric length, a negative
+    length other than the null marker `-1`, etc.).
 - Bulk payloads are raw bytes: a `Bulk` may contain embedded `\r\n`, and its
   declared length is authoritative (the codec never scans the payload for a
   terminator).
@@ -168,7 +172,9 @@ Redis.pipeline [Redis.get "a", Redis.get "b"]
   Redis clients use to send commands.
 - `encode3`/`decode3` follow the identical contract for RESP3 `value3` values.
   `decode3` reports bytes consumed and returns `NONE` on truncated/malformed
-  input, just like `decode`.
+  input, just like `decode`. `encode3` also raises `Encode` for a `BigNumber`
+  that is not a decimal numeral and a `Verbatim` format that is not 3 bytes
+  without `:`.
 
 <a name="double-formatting"></a>
 ### Double formatting
@@ -178,12 +184,14 @@ so the bytes are identical under MLton and Poly/ML:
 
 - non-finite values render as `inf`, `-inf`, `nan`;
 - integral values carry **no** decimal point — `3.0` → `,3\r\n`;
-- other values use a fixed-precision decimal with trailing zeros stripped —
-  `3.25` → `,3.25\r\n`;
+- other values use the fewest of 15, 16 or 17 significant digits that read back
+  as the same real, with trailing zeros stripped — `3.25` → `,3.25\r\n`,
+  `0.1` → `,0.1\r\n` — and an exponent below 0.0001 — `1.5E~7` → `,1.5e-7\r\n`;
 - negatives use a leading `-`, never SML's `~` — `~3.25` → `,-3.25\r\n`.
 
-It builds on `Real.fmt (StringCvt.FIX _)`, which is byte-identical across both
-compilers. Compare RESP3 `Double`s with an epsilon (never `=`).
+It builds on `Real.fmt (StringCvt.SCI _)`, which is byte-identical across both
+compilers, and on `IntInf` for integral values and for decoding. Every finite `Double` decodes to the real
+that was encoded.
 
 ## Example
 
