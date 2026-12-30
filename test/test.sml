@@ -403,6 +403,124 @@ struct
            | _ => Harness.check "decode3 20-digit Integer" false)
       val () = Harness.check "RESP3 large Integer round-trips"
                  (roundTrips3 (R.Integer big63))
+
+      (* ---- lengths near 2^31: `cursor + length` must not overflow ---- *)
+      val () = Harness.section "huge lengths decode to NONE"
+      fun quietly f = f () handle _ => false
+      val () = List.app
+        (fn h =>
+          (Harness.check ("decode " ^ h) (quietly (fn () => R.decode (h ^ "\r\n") = NONE));
+           Harness.check ("decode3 " ^ h) (quietly (fn () => none3 (h ^ "\r\n")))))
+        ["$2147483647", "$2147483634", "$2147483633", "$2147483648", "*2147483647"]
+      val () = List.app
+        (fn h => Harness.check ("decode3 " ^ h) (quietly (fn () => none3 (h ^ "\r\n"))))
+        ["=2147483647", "=2147483634", "%2147483647", "~2147483647"]
+
+      (* ---- strict length fields ---- *)
+      val () = Harness.section "length fields: digits or exactly -1"
+      val () = List.app
+        (fn f =>
+          (Harness.check ("decode " ^ String.toString f) (R.decode f = NONE);
+           Harness.check ("decode3 " ^ String.toString f) (none3 f)))
+        ["$-5\r\n", "*-7\r\n", "$-2\r\n", "$-0\r\n\r\n", "$+0\r\n\r\n", "*+0\r\n",
+         "*-01\r\n", "$\r\n\r\n", "$-\r\n"]
+      val () = List.app
+        (fn f => Harness.check ("decode3 " ^ String.toString f) (none3 f))
+        ["%-0\r\n", "~+0\r\n", ">-1\r\n", "%-1\r\n", "=-1\r\n",
+         "=3\r\n:ab\r\n", "=5\r\nab:cd\r\n", "=6\r\nabcd:e\r\n", "=3\r\nabc\r\n"]
+      val () = Harness.check "integer replies keep the optional +"
+                 (R.decode ":+5\r\n" = SOME (R.Int 5, 5))
+      val () = Harness.check "verbatim content may contain ':'"
+                 (roundTrips3 (R.Verbatim ("mkd", ":a:b")))
+      val () = Harness.check "verbatim content may be empty"
+                 (roundTrips3 (R.Verbatim ("txt", "")))
+
+      (* ---- values that have no encoding ---- *)
+      val () = Harness.section "encode rejects what would corrupt the stream"
+      fun encodeFails f = (ignore (f ()); false) handle R.Encode _ => true
+      fun fails v () = R.encode v
+      fun fails3 v () = R.encode3 v
+      val () = Harness.check "Simple with CRLF" (encodeFails (fails (R.Simple "OK\r\n:1")))
+      val () = Harness.check "Simple with LF" (encodeFails (fails (R.Simple "a\nb")))
+      val () = Harness.check "Error with CR" (encodeFails (fails (R.Error "a\r")))
+      val () = Harness.check "nested in an Array"
+                 (encodeFails (fails (R.Array (SOME [R.Int 1, R.Simple "\n"]))))
+      val () = Harness.check "SimpleString with CRLF"
+                 (encodeFails (fails3 (R.SimpleString "a\r\nb")))
+      val () = Harness.check "SimpleError with LF"
+                 (encodeFails (fails3 (R.SimpleError "\n")))
+      val () = List.app
+        (fn s => Harness.check ("BigNumber \"" ^ String.toString s ^ "\"")
+                   (encodeFails (fails3 (R.BigNumber s))))
+        ["", "-", "12x", "~5", "1\r\n:1"]
+      val () = List.app
+        (fn t => Harness.check ("Verbatim tag \"" ^ t ^ "\"")
+                   (encodeFails (fails3 (R.Verbatim (t, "c")))))
+        ["", "tx", "text", "a:b"]
+      val () = Harness.checkString "BigNumber +5 is fine"
+                 ("(+5\r\n", R.encode3 (R.BigNumber "+5"))
+
+      (* ---- Doubles: exact round trips, strict parsing ---- *)
+      val () = Harness.section "RESP3 Double precision"
+      val () = List.app
+        (fn (s, r) => Harness.checkString ("doubleToString " ^ s) (s, R.doubleToString r))
+        [("0.1", 0.1), ("-0.1", ~0.1), ("0.3", 0.3), ("123456.789", 123456.789),
+         ("0.0001", 0.0001), ("0.00012", 0.00012), ("1e-5", 1E~5), ("-1.5e-7", ~1.5E~7),
+         ("1e-20", 1E~20), ("0.3333333333333333", 1.0 / 3.0),
+         ("0.30000000000000004", 0.1 + 0.2), ("1.0000000000000002", 4503599627370497.0 / 4503599627370496.0),
+         ("2.220446049250313e-16", 1.0 / 4503599627370496.0),
+         ("4503599627370495.5", 4503599627370495.5), ("0", 0.0), ("-0", ~0.0)]
+      (* large integral values print every digit *)
+      val () = List.app
+        (fn n => Harness.checkString ("doubleToString of 100-digit " ^ String.substring (IntInf.toString n, 0, 5))
+                   (IntInf.toString n, R.doubleToString (Real.fromLargeInt n)))
+        [158939177053988915832122844082598785466854609569952765389771980757677653719234510826167173700911104,
+         IntInf.pow (2, 330)]
+      (* odd integers between 2^52 and 2^53, where adding 0.5 is inexact *)
+      val () = List.app
+        (fn s => Harness.checkString ("doubleToString " ^ s)
+                   (s, R.doubleToString
+                         (let val neg = String.isPrefix "-" s
+                              val r = Real.fromLargeInt (valOf (IntInf.fromString
+                                        (if neg then String.extract (s, 1, NONE) else s)))
+                          in if neg then ~r else r end)))
+        ["4503599627370497", "-4503599627370497", "5518851053638935",
+         "-5518851053638935", "7592978758345419", "9007199254740991",
+         "-9007199254740991"]
+      fun exact r =
+        case R.decode3 (R.encode3 (R.Double r)) of
+            SOME (R.Double r', _) => Real.== (r, r')
+          | _ => false
+      fun halves (r, 0) = true
+        | halves (r, n) = exact r andalso exact (~r) andalso halves (r / 2.0, n - 1)
+      val () = Harness.check "1.2345678901234567E~5 round-trips" (exact 1.2345678901234567E~5)
+      val () = Harness.check "pi/3 * 2^-k round-trips for k = 0..1080"
+                 (halves (Math.pi / 3.0, 1081))
+      val () = Harness.check "2^-k round-trips for k = 0..1080" (halves (1.0, 1081))
+      val () = Harness.check "1E22 * 2^-k round-trips for k = 0..200" (halves (1E22, 201))
+
+      val () = Harness.section "RESP3 Double parsing is strict"
+      val () = List.app
+        (fn t => Harness.check ("\"" ^ t ^ "\" is NONE") (none3 ("," ^ t ^ "\r\n")))
+        ["3abc", "~3", " 3", "3 ", "", "-", "+", ".5", ".", "-.5", "1e", "1e+", "1e~5",
+         "1e5x", "1.2.3", "--3", "+-3", "infinity", "INF", "NaN", "0x10"]
+      val () = List.app
+        (fn (t, r) =>
+          Harness.check ("\"" ^ t ^ "\" parses")
+            (case R.decode3 ("," ^ t ^ "\r\n") of
+                 SOME (R.Double r', n) => Real.== (r, r') andalso n = size t + 3
+               | _ => false))
+        [("3", 3.0), ("+3", 3.0), ("-3.5", ~3.5), ("1e5", 1E5), ("1E+5", 1E5),
+         ("25e-2", 0.25), ("-2.5E-1", ~0.25), ("007", 7.0), ("3.", 3.0), ("-3.", ~3.0), ("3.e5", 3E5), ("+inf", Real.posInf),
+         ("1e999999999999", Real.posInf), ("-1e999999999999", Real.negInf),
+         ("1e-999999999999", 0.0), ("0e999999999999", 0.0),
+         ("1e309", Real.posInf), ("9007199254740993", 9007199254740992.0),
+         ("9007199254740993.000000000000000000000001", 9007199254740994.0),
+         ("0.000000000000000000000000000000000000000025e40", 0.25)]
+      val () = Harness.check "nan and -nan"
+                 (List.all (fn t => case R.decode3 ("," ^ t ^ "\r\n") of
+                                        SOME (R.Double r, _) => Real.isNan r
+                                      | _ => false) ["nan", "-nan"])
     in
       ()
     end

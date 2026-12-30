@@ -22,7 +22,16 @@ struct
     | Bulk   of string option
     | Array  of resp list option
 
+  exception Encode of string
+
   (* ---- encoding ---- *)
+
+  (* A line payload ends at the first CRLF, so CR and LF inside it would split
+     the frame (and let a payload smuggle in extra ones). *)
+  fun lineText s =
+    if CharVector.exists (fn c => c = #"\r" orelse c = #"\n") s
+    then raise Encode "CR or LF in a line payload"
+    else s
 
   (* RESP integers use a leading '-' for negatives, unlike SML's Int.toString
      which prints '~'. Reformat by hand.
@@ -39,8 +48,8 @@ struct
 
   fun encodeInto b r =
     case r of
-        Simple s => (Buffer.addChar b #"+"; Buffer.addString b s; crlf b)
-      | Error s  => (Buffer.addChar b #"-"; Buffer.addString b s; crlf b)
+        Simple s => (Buffer.addChar b #"+"; Buffer.addString b (lineText s); crlf b)
+      | Error s  => (Buffer.addChar b #"-"; Buffer.addString b (lineText s); crlf b)
       | Int i    => (Buffer.addChar b #":"; Buffer.addString b (intStrInf i); crlf b)
       | Bulk NONE => Buffer.addString b "$-1\r\n"
       | Bulk (SOME s) =>
@@ -113,14 +122,17 @@ struct
      against the FIXED 32-bit signed range -- the width that MLton's default
      `int` is guaranteed to hold -- so an absurd length fails gracefully as
      "malformed" (NONE) on every compiler rather than raising Overflow on
-     MLton. (We use the fixed literals, not `Int.maxInt`, so the bound is the
-     same regardless of the host compiler's actual `int` width.) *)
-  val lenMin : IntInf.int = ~2147483648
-  val lenMax : IntInf.int =  2147483647
+     MLton. (We use the fixed literal, not `Int.maxInt`, so the bound is the
+     same regardless of the host compiler's actual `int` width.) A length is
+     unsigned; the one exception is the exact text "-1", which marks a null. *)
+  val lenMax : IntInf.int = 2147483647
   fun parseIntLine line =
-    case parseIntLineInf line of
-        NONE => NONE
-      | SOME n => if n >= lenMin andalso n <= lenMax then SOME (IntInf.toInt n) else NONE
+    if line = "-1" then SOME ~1
+    else if not (CharVector.all Char.isDigit line) then NONE
+    else
+      case parseIntLineInf line of
+          NONE => NONE
+        | SOME n => if n <= lenMax then SOME (IntInf.toInt n) else NONE
 
   (* Parse one value starting at absolute index `i`; returns (value, next). *)
   fun parseAt s i =
@@ -156,7 +168,7 @@ struct
                   if len < 0 then SOME (Bulk NONE, j)
                   else
                     (* need `len` payload bytes then a trailing CRLF *)
-                    if j + len + 2 > size s then NONE
+                    if len > size s - j - 2 then NONE
                     else if String.sub (s, j + len) = #"\r"
                          andalso String.sub (s, j + len + 1) = #"\n"
                     then SOME (Bulk (SOME (String.substring (s, j, len))), j + len + 2)
@@ -206,11 +218,81 @@ struct
     | BlobString of string option
     | Array3 of value3 list option
 
+  (* ---- decimal text -> real ----
+
+     Done on integers rather than with `Real.fromString`, which is not reliable
+     across compiler versions: some raise Overflow on a huge exponent, and some
+     builds of Poly/ML return half the value for text just below a power of two
+     (2.220446049250313e-16). *)
+
+  (* r * 2^e by exact power-of-two steps. *)
+  fun scale2 (r : real, e) =
+    if e >= 32 then scale2 (r * 4294967296.0, e - 32)
+    else if e >= 1 then scale2 (r * 2.0, e - 1)
+    else if e <= ~32 then scale2 (r / 4294967296.0, e + 32)
+    else if e <= ~1 then scale2 (r / 2.0, e + 1)
+    else r
+
+  (* The real nearest to n/d for n, d > 0, ties to even: take a quotient of at
+     least 55 bits, fold a nonzero remainder into its lowest bit, and round once
+     at the last bit a double can hold (2^-1074 or higher). *)
+  fun ratioToReal (n : IntInf.int, d : IntInf.int) : real =
+    let
+      val k = 55 - (IntInf.log2 n - IntInf.log2 d)
+      val (n, d) = if k >= 0 then (IntInf.<< (n, Word.fromInt k), d)
+                   else (n, IntInf.<< (d, Word.fromInt (~k)))
+      val (q, r) = IntInf.quotRem (n, d)
+      val q = if r = 0 then q else IntInf.orb (q, 1)
+      val last = Int.max (IntInf.log2 q - 52 - k, ~1074)
+      val drop = last + k
+    in
+      if last > 971 then Real.posInf
+      else if drop > 64 then 0.0
+      else
+        let
+          val unit = IntInf.<< (1, Word.fromInt drop)
+          val (m, low) = IntInf.quotRem (q, unit)
+          val m = case IntInf.compare (2 * low, unit) of
+                      LESS    => m
+                    | GREATER => m + 1
+                    | EQUAL   => m + IntInf.andb (m, 1)
+        in
+          scale2 (Real.fromLargeInt m, last)
+        end
+    end
+
+  (* `mant` is digits[.[digits]]; `exp` is SML integer text, or "" for none. *)
+  fun decimalToReal (mant, exp) =
+    let
+      val (whole, frac) =
+        case String.fields (fn c => c = #".") mant of
+            [w, f] => (w, f)
+          | _ => (mant, "")
+      val digits =
+        Substring.string (Substring.dropl (fn c => c = #"0")
+                            (Substring.full (whole ^ frac)))
+      val e = (if exp = "" then 0 else valOf (IntInf.fromString exp))
+              - IntInf.fromInt (size frac)
+      (* the value lies in [10^(top-1), 10^top) *)
+      val top = e + IntInf.fromInt (size digits)
+    in
+      if digits = "" orelse top < ~330 then 0.0
+      else if top > 310 then Real.posInf
+      else
+        let
+          val m = valOf (IntInf.fromString digits)
+          val e = IntInf.toInt e
+        in
+          if e >= 0 then ratioToReal (m * IntInf.pow (10, e), 1)
+          else ratioToReal (m, IntInf.pow (10, ~e))
+        end
+    end
+
   (* ---- RESP3 Double formatting (deterministic across compilers) ----
 
-     `Real.fmt (StringCvt.FIX n)` is byte-identical under MLton and Poly/ML,
-     so it is the basis for a fixed format. RESP3 emits integral doubles with
-     no decimal point and uses 'inf'/'-inf'/'nan' for non-finite values. *)
+     `Real.fmt (StringCvt.SCI n)` is byte-identical under MLton and Poly/ML,
+     so it is the basis for a fixed format. RESP3 emits integral doubles with no
+     decimal point and uses 'inf'/'-inf'/'nan' for non-finite values. *)
 
   fun dashSign s =
     if String.isPrefix "~" s then "-" ^ String.extract (s, 1, NONE) else s
@@ -227,17 +309,52 @@ struct
       String.substring (s, 0, k + 1)
     end
 
+  (* A positive non-integral value, with the fewest of 15, 16 or 17 significant
+     digits that read back as exactly `r` (17 always do), less trailing zeros. *)
+  fun fractionToString r =
+    let
+      fun sci n =
+        let
+          (* "d.dddE~x" -> "d.ddd" and "~x" *)
+          val (mant, exp) =
+            case String.fields (fn c => c = #"E")
+                   (Real.fmt (StringCvt.SCI (SOME (n - 1))) r) of
+                [m, e] => (m, e)
+              | _ => raise Fail "Redis.doubleToString"
+        in
+          if n >= 17 orelse Real.== (decimalToReal (mant, exp), r)
+          then (stripTrailingZeros mant, exp)
+          else sci (n + 1)
+        end
+      val (mant, exp) = sci 15
+      val digits = String.translate (fn #"." => "" | c => String.str c) mant
+      val e = valOf (Int.fromString exp)
+      fun zeros n = CharVector.tabulate (n, fn _ => #"0")
+    in
+      if e < ~4 then mant ^ "e" ^ dashSign exp
+      else if e < 0 then "0." ^ zeros (~e - 1) ^ digits
+      else
+        (* not integral, so there are digits after the point *)
+        String.substring (digits, 0, e + 1) ^ "." ^ String.extract (digits, e + 1, NONE)
+    end
+
   fun doubleToString r =
     if Real.isNan r then "nan"
     else if Real.== (r, Real.posInf) then "inf"
     else if Real.== (r, Real.negInf) then "-inf"
+    else if Real.== (r, 0.0) then (if Real.signBit r then "-0" else "0")
     else if Real.== (r, Real.realFloor r) then
-      (* integral value -> no decimal point *)
-      dashSign (Real.fmt (StringCvt.FIX (SOME 0)) r)
+      (* integral value -> no decimal point; through IntInf because Poly/ML's
+         `StringCvt.FIX` can drop a final digit of a large value. `r` is already
+         an integer, so truncation is exact; TO_NEAREST is not on Poly/ML, which
+         adds 0.5 first and so changes odd values above 2^52. *)
+      intStrInf (Real.toLargeInt IEEEReal.TO_ZERO r)
     else
-      stripTrailingZeros (dashSign (Real.fmt (StringCvt.FIX (SOME 17)) r))
+      if r < 0.0 then "-" ^ fractionToString (Real.~ r) else fractionToString r
 
   (* ---- RESP3 encoding ---- *)
+
+  fun verbatimTagOk fmt = size fmt = 3 andalso not (Char.contains fmt #":")
 
   fun encode3Into b v =
     case v of
@@ -246,9 +363,16 @@ struct
       | Boolean false   => Buffer.addString b "#f\r\n"
       | Double r        =>
           (Buffer.addChar b #","; Buffer.addString b (doubleToString r); crlf b)
-      | BigNumber s     => (Buffer.addChar b #"("; Buffer.addString b s; crlf b)
+      | BigNumber s     =>
+          if numeralOk s
+          then (Buffer.addChar b #"("; Buffer.addString b s; crlf b)
+          else raise Encode "BigNumber is not a decimal numeral"
       | Verbatim (fmt, content) =>
-          let val body = fmt ^ ":" ^ content
+          let
+            val () =
+              if verbatimTagOk fmt then ()
+              else raise Encode "Verbatim format is not 3 bytes without ':'"
+            val body = fmt ^ ":" ^ content
           in Buffer.addChar b #"="; Buffer.addString b (intStr (size body)); crlf b;
              Buffer.addString b body; crlf b
           end
@@ -261,8 +385,10 @@ struct
       | Push xs =>
           (Buffer.addChar b #">"; Buffer.addString b (intStr (length xs)); crlf b;
            List.app (encode3Into b) xs)
-      | SimpleString s => (Buffer.addChar b #"+"; Buffer.addString b s; crlf b)
-      | SimpleError s  => (Buffer.addChar b #"-"; Buffer.addString b s; crlf b)
+      | SimpleString s =>
+          (Buffer.addChar b #"+"; Buffer.addString b (lineText s); crlf b)
+      | SimpleError s  =>
+          (Buffer.addChar b #"-"; Buffer.addString b (lineText s); crlf b)
       | Integer i      => (Buffer.addChar b #":"; Buffer.addString b (intStrInf i); crlf b)
       | BlobString NONE => Buffer.addString b "$-1\r\n"
       | BlobString (SOME s) =>
@@ -277,29 +403,56 @@ struct
 
   (* ---- RESP3 decoding ---- *)
 
-  (* A big number is a (possibly signed) run of decimal digits; kept as text so
-     magnitudes beyond `int` survive. *)
-  fun isBigNum line =
+  (* Index of the first non-digit of `line` at or after `k`. *)
+  fun skipDigits (line, k) =
+    if k < size line andalso Char.isDigit (String.sub (line, k))
+    then skipDigits (line, k + 1) else k
+
+  (* Split an unsigned decimal `digits[.[digits]][(e|E)[+|-]digits]` starting at
+     `i0` into its mantissa text, whether the exponent is negative, and the
+     exponent digits ("" if absent). NONE unless the whole line matches. *)
+  fun splitDecimal (line, i0) =
     let
       val n = size line
-      fun digits k = k >= n orelse (Char.isDigit (String.sub (line, k)) andalso digits (k + 1))
+      val i1 = skipDigits (line, i0)
+      val i2 =
+        if i1 < n andalso String.sub (line, i1) = #"."
+        then skipDigits (line, i1 + 1) else i1
+      val mant = String.substring (line, i0, i2 - i0)
     in
-      n > 0 andalso
-      (case String.sub (line, 0) of
-           #"-" => n >= 2 andalso digits 1
-         | #"+" => n >= 2 andalso digits 1
-         | _    => digits 0)
+      if i1 = i0 then NONE
+      else if i2 = n then SOME (mant, false, "")
+      else if Char.toLower (String.sub (line, i2)) <> #"e" then NONE
+      else
+        let
+          val sign = if i2 + 1 < n then String.sub (line, i2 + 1) else #" "
+          val i3 = if sign = #"-" orelse sign = #"+" then i2 + 2 else i2 + 1
+        in
+          if i3 < n andalso skipDigits (line, i3) = n
+          then SOME (mant, sign = #"-", String.extract (line, i3, NONE))
+          else NONE
+        end
     end
 
-  (* Parse a RESP3 Double payload line. Accepts 'inf'/'-inf'/'+inf'/'nan' and
-     decimal numerals (RESP uses '-' for the sign; SML's reader wants '~'). *)
+  (* Parse a RESP3 Double payload line: 'inf', '+inf', '-inf', 'nan' ('-nan'
+     too, which printf-style servers can emit) or a decimal numeral. The line is
+     checked first because `Real.fromString` skips leading spaces, accepts '~'
+     and stops at the first character it does not understand. *)
   fun parseDouble line =
     if line = "inf" orelse line = "+inf" then SOME Real.posInf
     else if line = "-inf" then SOME Real.negInf
-    else if line = "nan" then SOME (Real.posInf - Real.posInf)
+    else if line = "nan" orelse line = "-nan" then SOME (Real.posInf - Real.posInf)
     else
-      let val t = if String.isPrefix "-" line then "~" ^ String.extract (line, 1, NONE) else line
-      in Real.fromString t end
+      let
+        val neg = String.isPrefix "-" line
+        val start = if neg orelse String.isPrefix "+" line then 1 else 0
+        fun signed r = if neg then Real.~ r else r
+      in
+        case splitDecimal (line, start) of
+            NONE => NONE
+          | SOME (mant, expNeg, exp) =>
+              SOME (signed (decimalToReal (mant, if expNeg then "~" ^ exp else exp)))
+      end
 
   (* Split a verbatim body "fmt:content" at its first ':'. *)
   fun splitColon body =
@@ -334,7 +487,7 @@ struct
          | #"(" => (case readLine (s, i + 1) of
                         NONE => NONE
                       | SOME (line, j) =>
-                          if isBigNum line then SOME (BigNumber line, j) else NONE)
+                          if numeralOk line then SOME (BigNumber line, j) else NONE)
          | #"=" => parseVerbatim s (i + 1)
          | #"%" => parseMap s (i + 1)
          | #"~" => parseSeq s (i + 1) Set
@@ -363,11 +516,14 @@ struct
                 NONE => NONE
               | SOME len =>
                   if len < 0 then NONE
-                  else if j + len + 2 > size s then NONE
+                  else if len > size s - j - 2 then NONE
                   else if String.sub (s, j + len) = #"\r"
                        andalso String.sub (s, j + len + 1) = #"\n"
                   then (case splitColon (String.substring (s, j, len)) of
-                            SOME (fmt, content) => SOME (Verbatim (fmt, content), j + len + 2)
+                            SOME (fmt, content) =>
+                              if verbatimTagOk fmt
+                              then SOME (Verbatim (fmt, content), j + len + 2)
+                              else NONE
                           | NONE => NONE)
                   else NONE))
 
@@ -420,7 +576,7 @@ struct
                 NONE => NONE
               | SOME len =>
                   if len < 0 then SOME (BlobString NONE, j)
-                  else if j + len + 2 > size s then NONE
+                  else if len > size s - j - 2 then NONE
                   else if String.sub (s, j + len) = #"\r"
                        andalso String.sub (s, j + len + 1) = #"\n"
                   then SOME (BlobString (SOME (String.substring (s, j, len))), j + len + 2)
